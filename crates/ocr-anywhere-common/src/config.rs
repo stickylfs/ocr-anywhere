@@ -1,12 +1,10 @@
-use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 
@@ -21,7 +19,7 @@ pub const MAX_HISTORY_RANGE: std::ops::RangeInclusive<usize> = 1..=10_000;
 const VK_F1: u32 = 0x70;
 const VK_F24: u32 = 0x87;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
     #[default]
     System,
@@ -50,7 +48,7 @@ impl std::fmt::Display for ThemeMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum MonitorTarget {
     #[default]
     Cursor,
@@ -84,7 +82,7 @@ impl std::fmt::Display for MonitorTarget {
 
 /// Global hotkey: `RegisterHotKey` modifier flags plus a virtual-key code
 /// (A-Z, 0-9 or F1-F24).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyConfig {
     pub modifiers: u32,
     pub vk_code: u32,
@@ -176,7 +174,7 @@ impl HotkeyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub language: LanguageMode,
     pub theme: ThemeMode,
@@ -388,66 +386,32 @@ max_entries = {}
 
 /// Adds or removes the `HKCU\...\Run` entry that starts `exe_path` at sign-in.
 pub fn set_windows_startup(enable: bool, exe_path: &std::path::Path) -> Result<(), u32> {
-    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
-        .encode_utf16()
-        .collect();
-    let app_name: Vec<u16> = RUN_VALUE_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = wide(RUN_VALUE_NAME);
+    let name = PCWSTR(name.as_ptr());
 
     unsafe {
-        if enable {
-            let path_str = format!("\"{}\"", exe_path.display());
-            let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut hkey = HKEY::default();
-
-            let res = RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                0,
-                PCWSTR::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                None,
-                &mut hkey,
-                None,
-            );
-            if res != ERROR_SUCCESS {
-                return Err(res.0);
-            }
-
-            let set_res = RegSetValueExW(
-                hkey,
-                PCWSTR(app_name.as_ptr()),
-                0,
-                REG_SZ,
-                Some(std::slice::from_raw_parts(
-                    wide_path.as_ptr() as *const u8,
-                    wide_path.len() * std::mem::size_of::<u16>(),
-                )),
-            );
-            let _ = RegCloseKey(hkey);
-            if set_res != ERROR_SUCCESS {
-                return Err(set_res.0);
-            }
+        if !enable {
+            // Fails when there is no entry, which is fine.
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey, name);
+            return Ok(());
+        }
+        let command = wide(&format!("\"{}\"", exe_path.display()));
+        let result = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            name,
+            REG_SZ.0,
+            Some(command.as_ptr().cast()),
+            std::mem::size_of_val(command.as_slice()) as u32,
+        );
+        if result == ERROR_SUCCESS {
+            Ok(())
         } else {
-            let mut hkey = HKEY::default();
-            let open_res = RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(subkey.as_ptr()),
-                0,
-                KEY_SET_VALUE,
-                &mut hkey,
-            );
-            if open_res == ERROR_SUCCESS {
-                let _ = RegDeleteValueW(hkey, PCWSTR(app_name.as_ptr()));
-                let _ = RegCloseKey(hkey);
-            }
+            Err(result.0)
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -517,6 +481,7 @@ max_entries = 50
 
     #[test]
     fn test_hotkey_keys() {
+        assert_eq!(HotkeyConfig::default().display_string(), "Ctrl+Alt+O");
         assert_eq!(HotkeyConfig::parse_key("f12"), Some(0x7B));
         assert_eq!(HotkeyConfig::parse_key("F25"), None);
         assert_eq!(HotkeyConfig::parse_key("7"), Some(0x37));

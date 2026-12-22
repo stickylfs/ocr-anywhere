@@ -6,8 +6,6 @@ fn recognized(text: &str, language_tag: &str) -> RecognizedText {
     RecognizedText {
         text: text.to_string(),
         language_tag: language_tag.to_string(),
-        line_count: text.lines().count(),
-        word_count: text.split_whitespace().count(),
     }
 }
 
@@ -82,6 +80,14 @@ fn test_time_after_date_is_repaired() {
     assert_eq!(
         normalize_ocr_timestamp("09/09/2026 15:48"),
         "09/09/2026 15:48"
+    );
+}
+
+#[test]
+fn test_symbol_inside_the_year_does_not_panic() {
+    assert_eq!(
+        normalize_ocr_timestamp("09/09/202•16'04"),
+        "09/09/202•16'04"
     );
 }
 

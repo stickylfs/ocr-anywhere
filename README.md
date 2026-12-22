@@ -49,6 +49,16 @@ Recognition uses the OCR engine built into Windows (`Windows.Media.Ocr`): nothin
 - Windows 10 (version 1809 or later) or Windows 11 (x64, x86 or ARM64).
 - At least one OCR-capable Windows language (any display language installed with its basic typing/OCR features, e.g. English or Spanish). Add languages in *Settings → Time & language → Language & region*.
 
+## Resource usage
+
+Measured at idle (one minute after startup, no interaction) on Windows 10 x64, Intel Core i7-8700K, release build:
+
+| CPU | RAM |
+| :--- | :--- |
+| < 0.1% | 1.3 MB |
+
+CPU is the average over 60 seconds; RAM is the private working set (the *Memory* column in Task Manager).
+
 ## Installation
 
 Download the installer from the [Releases](https://github.com/stickylfs/ocr-anywhere/releases) page and run it:

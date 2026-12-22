@@ -14,7 +14,6 @@ pub struct HistoryEntry {
 }
 
 /// Capture history, persisted as DPAPI-encrypted JSON (newest entry first).
-#[derive(Debug, Clone)]
 pub struct HistoryStore {
     pub entries: Vec<HistoryEntry>,
     pub max_entries: usize,
@@ -47,10 +46,6 @@ impl HistoryStore {
             store.entries.clear();
         }
         store
-    }
-
-    pub fn load_default() -> Self {
-        Self::new(default_history_path(), 100)
     }
 
     pub fn load(&mut self) -> Result<(), String> {
@@ -108,7 +103,7 @@ impl HistoryStore {
         }
     }
 
-    pub fn add_entry(&mut self, text: String) -> Result<HistoryEntry, String> {
+    pub fn add_entry(&mut self, text: String) -> Result<(), String> {
         if text.trim().is_empty() {
             return Err("Cannot add empty entry".to_string());
         }
@@ -122,21 +117,18 @@ impl HistoryStore {
             text,
         };
 
-        self.entries.insert(0, entry.clone());
+        self.entries.insert(0, entry);
         self.prune();
-        self.save()?;
-        Ok(entry)
+        self.save()
     }
 
     pub fn delete_entry(&mut self, id: &str) -> bool {
-        let initial_len = self.entries.len();
-        self.entries.retain(|e| e.id != id);
-        if self.entries.len() != initial_len {
-            let _ = self.save();
-            true
-        } else {
-            false
-        }
+        let Some(index) = self.entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        self.entries.remove(index);
+        let _ = self.save();
+        true
     }
 
     pub fn clear(&mut self) -> Result<(), String> {

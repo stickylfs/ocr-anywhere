@@ -1,40 +1,110 @@
 use windows::core::Result as WinResult;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Security::Cryptography::CryptographicBuffer;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-    SRCCOPY,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
+    HBITMAP, HDC, ROP_CODE, SRCCOPY,
 };
 
-use super::monitor::MonitorInfo;
-
-const CAPTUREBLT: u32 = 0x40000000;
-
-/// Freeze-frame snapshot of one monitor. Owns the GDI bitmap used to paint the
-/// selection overlay, so it is intentionally not `Clone` (a copy would delete
-/// the same bitmap twice).
-pub struct CapturedFrame {
-    pub monitor: MonitorInfo,
+/// A GDI bitmap compatible with the screen.
+pub struct ScreenBitmap {
+    pub handle: HBITMAP,
     pub width: i32,
     pub height: i32,
-    /// Top-down 32-bit BGRA pixels.
-    pub bgra_pixels: Vec<u8>,
-    pub hbitmap_handle: isize,
 }
 
-impl Drop for CapturedFrame {
+impl Drop for ScreenBitmap {
     fn drop(&mut self) {
-        if self.hbitmap_handle != 0 {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.hbitmap_handle as _));
-            }
-            self.hbitmap_handle = 0;
+        unsafe {
+            let _ = DeleteObject(self.handle);
         }
     }
 }
 
+impl ScreenBitmap {
+    /// Creates a bitmap and draws it with `draw(bitmap DC, screen DC)`.
+    pub fn draw(
+        width: i32,
+        height: i32,
+        draw: impl FnOnce(HDC, HDC) -> WinResult<()>,
+    ) -> Result<Self, String> {
+        unsafe {
+            let screen = GetDC(HWND::default());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = Self {
+                handle: CreateCompatibleBitmap(screen, width, height),
+                width,
+                height,
+            };
+            let result = if dc.is_invalid() || bitmap.handle.is_invalid() {
+                Err("Failed to create the screen bitmap".to_string())
+            } else {
+                let old = SelectObject(dc, bitmap.handle);
+                let drawn = draw(dc, screen);
+                SelectObject(dc, old);
+                drawn.map_err(|e| format!("BitBlt screen capture failed: {e}"))
+            };
+            let _ = DeleteDC(dc);
+            ReleaseDC(HWND::default(), screen);
+            result.map(|()| bitmap)
+        }
+    }
+
+    /// Copies the area of `source` that starts at (`x`, `y`).
+    unsafe fn copy_from(
+        source: HDC,
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        rop: ROP_CODE,
+    ) -> Result<Self, String> {
+        Self::draw(width, height, |dc, _| {
+            BitBlt(dc, 0, 0, width, height, source, x, y, rop)
+        })
+    }
+
+    fn pixels(&self) -> Result<CapturedRegion, String> {
+        let (width, height) = (self.width as u32, self.height as u32);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: self.width,
+                biHeight: -self.height, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra_data = vec![0u8; width as usize * height as usize * 4];
+        let lines = unsafe {
+            let screen = GetDC(HWND::default());
+            let lines = GetDIBits(
+                screen,
+                self.handle,
+                0,
+                height,
+                Some(bgra_data.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(HWND::default(), screen);
+            lines
+        };
+        if lines == 0 {
+            return Err("GetDIBits failed to extract pixel buffer".to_string());
+        }
+        Ok(CapturedRegion {
+            width,
+            height,
+            bgra_data,
+        })
+    }
+}
+
+/// Top-down 32-bit BGRA pixels.
 #[derive(Clone, Debug)]
 pub struct CapturedRegion {
     pub width: u32,
@@ -42,154 +112,40 @@ pub struct CapturedRegion {
     pub bgra_data: Vec<u8>,
 }
 
-/// Takes an instantaneous freeze-frame snapshot of the specified monitor using GDI BitBlt.
-pub fn capture_monitor_snapshot(monitor: &MonitorInfo) -> Result<CapturedFrame, String> {
-    let width = monitor.width();
-    let height = monitor.height();
-
-    if width <= 0 || height <= 0 {
-        return Err("Invalid monitor dimensions".to_string());
-    }
-
+/// Takes a freeze-frame snapshot of a screen area.
+pub fn capture_screen(area: &RECT) -> Result<ScreenBitmap, String> {
+    let size = (area.right - area.left, area.bottom - area.top);
     unsafe {
-        let hdc_screen = GetDC(HWND::default());
-        if hdc_screen.is_invalid() {
-            return Err("Failed to get screen DC".to_string());
-        }
-
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        if hdc_mem.is_invalid() {
-            let _ = ReleaseDC(HWND::default(), hdc_screen);
-            return Err("Failed to create memory DC".to_string());
-        }
-
-        let hbitmap = CreateCompatibleBitmap(hdc_screen, width, height);
-        if hbitmap.is_invalid() {
-            let _ = DeleteDC(hdc_mem);
-            let _ = ReleaseDC(HWND::default(), hdc_screen);
-            return Err("Failed to create compatible bitmap".to_string());
-        }
-
-        let old_obj = SelectObject(hdc_mem, hbitmap);
-
-        // Blit the monitor region into memory bitmap
-        let blt_res = BitBlt(
-            hdc_mem,
-            0,
-            0,
-            width,
-            height,
-            hdc_screen,
-            monitor.rect.left,
-            monitor.rect.top,
-            SRCCOPY | windows::Win32::Graphics::Gdi::ROP_CODE(CAPTUREBLT),
-        );
-
-        if let Err(e) = blt_res {
-            let _ = SelectObject(hdc_mem, old_obj);
-            let _ = DeleteObject(hbitmap);
-            let _ = DeleteDC(hdc_mem);
-            let _ = ReleaseDC(HWND::default(), hdc_screen);
-            return Err(format!("BitBlt screen capture failed: {}", e));
-        }
-
-        // Prepare BITMAPINFO for 32-bit BGRA top-down retrieval
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // Negative indicates top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: (width as u32) * (height as u32) * 4,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            ..Default::default()
-        };
-
-        let mut bgra_pixels = vec![0u8; width as usize * height as usize * 4];
-
-        let scan_lines = GetDIBits(
-            hdc_mem,
-            hbitmap,
-            0,
-            height as u32,
-            Some(bgra_pixels.as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
-
-        // Clean up GDI objects (keep hbitmap inside CapturedFrame for fast rendering)
-        let _ = SelectObject(hdc_mem, old_obj);
-        let _ = DeleteDC(hdc_mem);
-        let _ = ReleaseDC(HWND::default(), hdc_screen);
-
-        if scan_lines == 0 {
-            let _ = DeleteObject(hbitmap);
-            return Err("GetDIBits failed to extract pixel buffer".to_string());
-        }
-
-        Ok(CapturedFrame {
-            monitor: monitor.clone(),
-            width,
-            height,
-            bgra_pixels,
-            hbitmap_handle: hbitmap.0 as isize,
-        })
+        let screen = GetDC(HWND::default());
+        let origin = (area.left, area.top);
+        let snapshot = ScreenBitmap::copy_from(screen, origin, size, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(HWND::default(), screen);
+        snapshot
     }
 }
 
-/// Crops a sub-region (in monitor-relative coordinates) from a CapturedFrame.
-pub fn crop_region(
-    frame: &CapturedFrame,
-    rel_rect: windows::Win32::Foundation::RECT,
-) -> Result<CapturedRegion, String> {
-    let mut x1 = rel_rect.left.max(0).min(frame.width);
-    let mut y1 = rel_rect.top.max(0).min(frame.height);
-    let mut x2 = rel_rect.right.max(0).min(frame.width);
-    let mut y2 = rel_rect.bottom.max(0).min(frame.height);
-
-    if x1 > x2 {
-        std::mem::swap(&mut x1, &mut x2);
+/// Reads the pixels of `area` (in bitmap coordinates, clamped to the bitmap).
+/// `Ok(None)` when the area is empty.
+pub fn crop_region(bitmap: &ScreenBitmap, area: &RECT) -> Result<Option<CapturedRegion>, String> {
+    let (x1, x2) = (area.left.max(0), area.right.min(bitmap.width));
+    let (y1, y2) = (area.top.max(0), area.bottom.min(bitmap.height));
+    if x2 <= x1 || y2 <= y1 {
+        return Ok(None);
     }
-    if y1 > y2 {
-        std::mem::swap(&mut y1, &mut y2);
+    unsafe {
+        let source = CreateCompatibleDC(None);
+        let old = SelectObject(source, bitmap.handle);
+        let crop = ScreenBitmap::copy_from(source, (x1, y1), (x2 - x1, y2 - y1), SRCCOPY);
+        SelectObject(source, old);
+        let _ = DeleteDC(source);
+        crop?.pixels().map(Some)
     }
-
-    let crop_w = (x2 - x1) as usize;
-    let crop_h = (y2 - y1) as usize;
-
-    if crop_w == 0 || crop_h == 0 {
-        return Err("Selected crop region is empty".to_string());
-    }
-
-    let mut cropped_data = Vec::with_capacity(crop_w * crop_h * 4);
-    let stride = (frame.width * 4) as usize;
-
-    for row in y1..y2 {
-        let start = (row as usize * stride) + (x1 as usize * 4);
-        let end = start + (crop_w * 4);
-        if end <= frame.bgra_pixels.len() {
-            cropped_data.extend_from_slice(&frame.bgra_pixels[start..end]);
-        }
-    }
-
-    Ok(CapturedRegion {
-        width: crop_w as u32,
-        height: crop_h as u32,
-        bgra_data: cropped_data,
-    })
 }
 
 /// Converts a CapturedRegion into a WinRT SoftwareBitmap.
 pub fn create_software_bitmap(region: &CapturedRegion) -> WinResult<SoftwareBitmap> {
-    let ibuffer = CryptographicBuffer::CreateFromByteArray(&region.bgra_data)?;
     SoftwareBitmap::CreateCopyFromBuffer(
-        &ibuffer,
+        &CryptographicBuffer::CreateFromByteArray(&region.bgra_data)?,
         BitmapPixelFormat::Bgra8,
         region.width as i32,
         region.height as i32,

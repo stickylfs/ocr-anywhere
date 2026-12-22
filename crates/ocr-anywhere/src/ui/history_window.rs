@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, FillRect, SetBkColor, SetBkMode, SetTextColor, HBRUSH, HDC, TRANSPARENT,
+    DeleteObject, FillRect, InvalidateRect, SetBkColor, SetBkMode, SetTextColor, HBRUSH, HDC,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -16,8 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_YESNO, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WA_INACTIVE,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
     WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VSCROLL,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_SETREDRAW, WM_SIZE, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VSCROLL,
 };
 
 use crate::clipboard::set_clipboard_text;
@@ -224,19 +226,20 @@ unsafe fn refresh(state: &mut HistoryWindowState) {
     let previous_id = selected_index(state).map(|i| state.filtered_entries[i].id.clone());
     let query = window_text(c.search).to_lowercase();
     let query = query.trim();
+    let filtered: Vec<HistoryEntry> = state
+        .store
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|e| query.is_empty() || e.text.to_lowercase().contains(query))
+        .cloned()
+        .collect();
 
-    let all = state.store.lock().unwrap().entries.clone();
-    state.filtered_entries = if query.is_empty() {
-        all
-    } else {
-        all.into_iter()
-            .filter(|e| e.text.to_lowercase().contains(query))
-            .collect()
-    };
-
-    let c = state.controls.as_ref().unwrap();
+    // The list is painted once, not for every item.
+    SendMessageW(c.list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
     SendMessageW(c.list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
-    for entry in &state.filtered_entries {
+    for entry in &filtered {
         let label = wide(&list_label(entry));
         SendMessageW(
             c.list,
@@ -247,11 +250,14 @@ unsafe fn refresh(state: &mut HistoryWindowState) {
     }
 
     let selection = previous_id
-        .and_then(|id| state.filtered_entries.iter().position(|e| e.id == id))
-        .or((!state.filtered_entries.is_empty()).then_some(0));
+        .and_then(|id| filtered.iter().position(|e| e.id == id))
+        .or((!filtered.is_empty()).then_some(0));
     if let Some(i) = selection {
         SendMessageW(c.list, LB_SETCURSEL, WPARAM(i), LPARAM(0));
     }
+    SendMessageW(c.list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+    let _ = InvalidateRect(c.list, None, true);
+    state.filtered_entries = filtered;
     update_preview(state);
 }
 
@@ -260,11 +266,9 @@ unsafe fn update_preview(state: &HistoryWindowState) {
         return;
     };
     let text = match selected_index(state) {
-        Some(i) => state.filtered_entries[i].text.clone(),
-        None if !state.settings.lock().unwrap().history_enabled => {
-            state.lang.history_disabled().to_string()
-        }
-        None => state.lang.history_no_items().to_string(),
+        Some(i) => state.filtered_entries[i].text.as_str(),
+        None if !state.settings.lock().unwrap().history_enabled => state.lang.history_disabled(),
+        None => state.lang.history_no_items(),
     };
     // The multiline EDIT control needs CRLF line breaks.
     let text = text.replace("\r\n", "\n").replace('\n', "\r\n");

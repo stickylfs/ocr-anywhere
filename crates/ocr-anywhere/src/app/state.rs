@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::capture::monitor::get_target_monitor;
-use crate::capture::screen::{capture_monitor_snapshot, crop_region};
+use crate::capture::screen::{capture_screen, crop_region};
 use crate::clipboard::set_clipboard_text;
 use crate::history::storage::HistoryStore;
 use crate::ocr::language::{OcrError, OcrManager};
@@ -14,7 +14,7 @@ use crate::settings::storage::AppSettings;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureOutcome {
     /// Text was recognized and copied to the clipboard.
-    Copied(String),
+    Copied,
     /// The user cancelled the selection.
     Cancelled,
     /// The selection contained no recognizable text.
@@ -24,7 +24,7 @@ pub enum CaptureOutcome {
     /// No Windows OCR language is installed.
     NoOcrLanguages,
     /// Text was copied, but saving it in the history failed.
-    CopiedHistoryFailed(String),
+    CopiedHistoryFailed,
     /// The clipboard could not be opened (usually another app holds it).
     ClipboardFailed {
         error: String,
@@ -52,9 +52,6 @@ pub struct AppCoordinator {
 
 impl AppCoordinator {
     pub fn new(settings: Arc<Mutex<AppSettings>>, history: Arc<Mutex<HistoryStore>>) -> Self {
-        let max_entries = settings.lock().unwrap().max_history_entries;
-        history.lock().unwrap().set_max_entries(max_entries);
-
         Self {
             settings,
             history,
@@ -92,19 +89,20 @@ impl AppCoordinator {
             )
         };
 
-        let monitor = get_target_monitor(&monitor_target);
-        let frame = match capture_monitor_snapshot(&monitor) {
-            Ok(frame) => frame,
-            Err(e) => return CaptureOutcome::Failed(format!("Screen capture error: {}", e)),
+        let Some(monitor) = get_target_monitor(&monitor_target) else {
+            return CaptureOutcome::Failed("No monitor found".to_string());
         };
-
-        let Some(selection) = run_selection_overlay(&frame) else {
+        let frame = match capture_screen(&monitor.rect) {
+            Ok(frame) => frame,
+            Err(e) => return CaptureOutcome::Failed(format!("Screen capture error: {e}")),
+        };
+        let Some(selection) = run_selection_overlay(&frame, &monitor.rect) else {
             return CaptureOutcome::Cancelled;
         };
-
-        let cropped = match crop_region(&frame, selection) {
-            Ok(region) => region,
-            Err(_) => return CaptureOutcome::Cancelled,
+        let cropped = match crop_region(&frame, &selection) {
+            Ok(Some(region)) => region,
+            Ok(None) => return CaptureOutcome::Cancelled,
+            Err(e) => return CaptureOutcome::Failed(format!("Screen capture error: {e}")),
         };
         // Release the full-screen snapshot before recognition.
         drop(frame);
@@ -136,8 +134,8 @@ impl AppCoordinator {
             };
         }
         if history_saved == Some(false) {
-            return CaptureOutcome::CopiedHistoryFailed(text.to_string());
+            return CaptureOutcome::CopiedHistoryFailed;
         }
-        CaptureOutcome::Copied(text.to_string())
+        CaptureOutcome::Copied
     }
 }

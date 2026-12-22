@@ -18,7 +18,7 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::wide(text);
     let bytes_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {

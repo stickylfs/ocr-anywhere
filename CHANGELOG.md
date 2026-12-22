@@ -3,6 +3,17 @@
 All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-22
+
+### Changed
+- Recognition starts sooner: preparing an image before recognition is up to 7 times faster, with the same result.
+- The selection overlay only repaints the area that changed, and only the selected pixels are copied out of the frozen screen, for lower CPU and memory use.
+- The capture history filters before copying entries, so searching a long history is lighter.
+- Smaller, simpler code in the app and the installer.
+
+### Fixed
+- Recognized text with a symbol right after a date (such as `09/09/202•16'04`) could close the app.
+
 ## [1.0.0] - 2026-10-14
 
 First public release.

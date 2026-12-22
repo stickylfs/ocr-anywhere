@@ -9,7 +9,6 @@ pub const OCR_HOTKEY_ID: i32 = 1001;
 
 pub struct HotkeyManager {
     hwnd: HWND,
-    current_config: Option<HotkeyConfig>,
     is_registered: bool,
 }
 
@@ -17,30 +16,18 @@ impl HotkeyManager {
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd,
-            current_config: None,
             is_registered: false,
         }
     }
 
-    pub fn register(&mut self, config: &HotkeyConfig) -> Result<(), String> {
+    /// Replaces the registered hotkey. Returns `false` when another application
+    /// already uses it.
+    pub fn register(&mut self, config: &HotkeyConfig) -> bool {
         self.unregister();
-
         let modifiers = HOT_KEY_MODIFIERS(config.modifiers | MOD_NOREPEAT.0);
-        let vk = config.vk_code;
-
-        unsafe {
-            let res = RegisterHotKey(self.hwnd, OCR_HOTKEY_ID, modifiers, vk);
-            if res.is_err() {
-                return Err(format!(
-                    "Hotkey {} is already in use by another application",
-                    config.display_string()
-                ));
-            }
-        }
-
-        self.current_config = Some(config.clone());
-        self.is_registered = true;
-        Ok(())
+        self.is_registered =
+            unsafe { RegisterHotKey(self.hwnd, OCR_HOTKEY_ID, modifiers, config.vk_code) }.is_ok();
+        self.is_registered
     }
 
     pub fn unregister(&mut self) {

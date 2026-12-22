@@ -7,7 +7,6 @@ pub mod theme;
 
 pub use history_window::show_history_window;
 pub use settings_window::show_settings_window;
-pub use theme::{apply_theme_to_window, get_effective_theme, is_system_dark_mode, ThemeColors};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IsDialogMessageW, MSG};

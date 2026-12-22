@@ -1,90 +1,54 @@
 use ocr_anywhere::history::storage::HistoryStore;
-use std::env::temp_dir;
+use std::path::PathBuf;
+
+/// History file in the temporary folder, deleted when dropped.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let file = format!("ocr_test_{name}_{}.dat", std::process::id());
+        Self(std::env::temp_dir().join(file))
+    }
+
+    fn open(&self, max_entries: usize) -> HistoryStore {
+        HistoryStore::new(self.0.clone(), max_entries)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn texts(store: &HistoryStore) -> Vec<&str> {
+    store.entries.iter().map(|e| e.text.as_str()).collect()
+}
 
 #[test]
-fn test_history_add_and_prune() {
-    let mut temp_path = temp_dir();
-    temp_path.push(format!(
-        "ocr_test_history_{}.dat",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-
-    let mut store = HistoryStore::new(temp_path.clone(), 3);
-
-    store.add_entry("Clip 1".to_string()).unwrap();
-    store.add_entry("Clip 2".to_string()).unwrap();
-    store.add_entry("Clip 3".to_string()).unwrap();
-
-    assert_eq!(store.entries.len(), 3);
-    assert_eq!(store.entries[0].text, "Clip 3"); // Most recent first
-    assert_eq!(store.entries[2].text, "Clip 1");
-
-    // Add 4th clip -> should prune oldest
-    store.add_entry("Clip 4".to_string()).unwrap();
-    assert_eq!(store.entries.len(), 3);
-    assert_eq!(store.entries[0].text, "Clip 4");
-    assert_eq!(store.entries[1].text, "Clip 3");
-    assert_eq!(store.entries[2].text, "Clip 2");
-
-    // Clean up
-    let _ = std::fs::remove_file(&temp_path);
+fn test_history_add_prune_and_reload() {
+    let file = TempFile::new("prune");
+    let mut store = file.open(3);
+    for text in ["Clip 1", "Clip 2", "Clip 3", "Clip 4"] {
+        store.add_entry(text.to_string()).unwrap();
+    }
+    // Newest first; the oldest one is dropped.
+    assert_eq!(texts(&store), ["Clip 4", "Clip 3", "Clip 2"]);
+    assert_eq!(texts(&file.open(3)), ["Clip 4", "Clip 3", "Clip 2"]);
 }
 
 #[test]
 fn test_history_delete_and_clear() {
-    let mut temp_path = temp_dir();
-    temp_path.push(format!(
-        "ocr_test_history_del_{}.dat",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let file = TempFile::new("delete");
+    let mut store = file.open(10);
+    store.add_entry("Entry to keep".to_string()).unwrap();
+    store.add_entry("Entry to delete".to_string()).unwrap();
 
-    let mut store = HistoryStore::new(temp_path.clone(), 10);
-    let e1 = store.add_entry("Entry to keep".to_string()).unwrap();
-    let e2 = store.add_entry("Entry to delete".to_string()).unwrap();
-
-    assert_eq!(store.entries.len(), 2);
-
-    let deleted = store.delete_entry(&e2.id);
-    assert!(deleted);
-    assert_eq!(store.entries.len(), 1);
-    assert_eq!(store.entries[0].id, e1.id);
+    let id = store.entries[0].id.clone();
+    assert!(store.delete_entry(&id));
+    assert!(!store.delete_entry(&id));
+    assert_eq!(texts(&store), ["Entry to keep"]);
 
     store.clear().unwrap();
-    assert_eq!(store.entries.len(), 0);
-
-    let _ = std::fs::remove_file(&temp_path);
-}
-
-#[test]
-fn test_history_persistence_roundtrip() {
-    let mut temp_path = temp_dir();
-    temp_path.push(format!(
-        "ocr_test_persist_{}.dat",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-
-    {
-        let mut store = HistoryStore::new(temp_path.clone(), 10);
-        store
-            .add_entry("Persisted sample text".to_string())
-            .unwrap();
-    }
-
-    // Reload from disk
-    let mut reloaded = HistoryStore::new(temp_path.clone(), 10);
-    reloaded.load().unwrap();
-
-    assert_eq!(reloaded.entries.len(), 1);
-    assert_eq!(reloaded.entries[0].text, "Persisted sample text");
-
-    let _ = std::fs::remove_file(&temp_path);
+    assert!(file.open(10).entries.is_empty());
 }

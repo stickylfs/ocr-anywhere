@@ -74,7 +74,7 @@ impl MainAppState {
     /// is reported with a dialog that leads to the shortcut setting.
     fn register_hotkey(&mut self) {
         let hotkey = self.coordinator.settings.lock().unwrap().hotkey.clone();
-        if self.hotkey_mgr.register(&hotkey).is_err() {
+        if !self.hotkey_mgr.register(&hotkey) {
             let lang = self.language();
             let label = hotkey.display_string();
             self.alert(
@@ -109,7 +109,7 @@ impl MainAppState {
         let lang = self.language();
         match self.coordinator.trigger_ocr_pipeline() {
             CaptureOutcome::NoText => self.notify(lang.no_text_found(), false),
-            CaptureOutcome::CopiedHistoryFailed(_) => self.notify(lang.history_save_failed(), true),
+            CaptureOutcome::CopiedHistoryFailed => self.notify(lang.history_save_failed(), true),
             CaptureOutcome::NoOcrLanguages => self.alert(
                 Alert {
                     instruction: lang.no_ocr_languages_title().to_string(),
@@ -156,7 +156,7 @@ impl MainAppState {
                 },
                 lang.capture_failed(),
             ),
-            CaptureOutcome::Copied(_) | CaptureOutcome::Cancelled | CaptureOutcome::Busy => {}
+            CaptureOutcome::Copied | CaptureOutcome::Cancelled | CaptureOutcome::Busy => {}
         }
     }
 
@@ -222,7 +222,6 @@ fn main() {
             ..Default::default()
         };
         let _ = RegisterClassExW(&wnd_class);
-        let lang_for_errors = lang;
 
         let state_ptr = Box::into_raw(Box::new(MainAppState {
             coordinator: AppCoordinator::new(Arc::clone(&settings), history),
@@ -248,10 +247,7 @@ fn main() {
         )
         .is_err()
         {
-            show_startup_error(
-                lang_for_errors,
-                &windows::core::Error::from_win32().to_string(),
-            );
+            show_startup_error(lang, &windows::core::Error::from_win32().to_string());
             drop(Box::from_raw(state_ptr));
             CoUninitialize();
             return;

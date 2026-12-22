@@ -1,10 +1,9 @@
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AlphaBlend, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetStockObject,
-    InvalidateRect, Rectangle, ReleaseDC, SelectObject, AC_SRC_OVER, BLENDFUNCTION, HBITMAP,
-    HBRUSH, HDC, HGDIOBJ, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    AlphaBlend, BeginPaint, BitBlt, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+    EndPaint, FillRect, InvalidateRect, PatBlt, SelectObject, ValidateRect, AC_SRC_OVER, BLACKNESS,
+    BLENDFUNCTION, HBITMAP, HBRUSH, HDC, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -19,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::capture::screen::CapturedFrame;
+use crate::capture::screen::ScreenBitmap;
 
 const OVERLAY_CLASS_NAME: PCWSTR = w!("OCRAnywhere_OverlayClass");
 
@@ -32,21 +31,25 @@ const DIM_ALPHA: u8 = 110;
 /// Selection border color (BGR).
 const BORDER_COLOR: COLORREF = COLORREF(0x00EB_8000);
 
-struct OverlayState {
-    /// Borrowed from `run_selection_overlay`, which outlives the window.
-    frame: *const CapturedFrame,
+/// Thickness of the selection border, half of it outside the selection.
+const BORDER: i32 = 2;
+
+struct OverlayState<'a> {
+    frame: &'a ScreenBitmap,
+    /// `frame`, darkened once: painting only copies from one or the other.
+    dimmed: ScreenBitmap,
     start_pt: Option<POINT>,
     current_pt: Option<POINT>,
+    /// Selection on the screen since the last paint (`None` before the first).
+    painted: Option<RECT>,
     is_dragging: bool,
     selection_result: Option<RECT>,
     /// Set once the window is being destroyed (destruction itself sends
     /// `WM_ACTIVATE`, which must not trigger a second `DestroyWindow`).
     closing: bool,
-    /// 1x1 black bitmap stretched with `AlphaBlend` to dim the screen.
-    dark_bitmap: HBITMAP,
 }
 
-impl OverlayState {
+impl OverlayState<'_> {
     /// Closes the overlay exactly once.
     unsafe fn close(&mut self, hwnd: HWND) {
         if !self.closing {
@@ -55,14 +58,10 @@ impl OverlayState {
         }
     }
 
-    fn frame(&self) -> &CapturedFrame {
-        unsafe { &*self.frame }
-    }
-
     /// Current selection in window coordinates, clamped to the frame.
     fn selection(&self) -> Option<RECT> {
         let (s, c) = (self.start_pt?, self.current_pt?);
-        let (w, h) = (self.frame().width, self.frame().height);
+        let (w, h) = (self.frame.width, self.frame.height);
         Some(RECT {
             left: s.x.min(c.x).clamp(0, w),
             top: s.y.min(c.y).clamp(0, h),
@@ -72,13 +71,13 @@ impl OverlayState {
     }
 }
 
-impl Drop for OverlayState {
-    fn drop(&mut self) {
-        if !self.dark_bitmap.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(self.dark_bitmap);
-            }
-        }
+/// `rect` grown (or shrunk, when negative) by `by` pixels.
+fn inflate(rect: &RECT, by: i32) -> RECT {
+    RECT {
+        left: rect.left - by,
+        top: rect.top - by,
+        right: rect.right + by,
+        bottom: rect.bottom + by,
     }
 }
 
@@ -89,35 +88,35 @@ fn point_from_lparam(lparam: LPARAM) -> POINT {
     }
 }
 
-unsafe fn create_dark_bitmap() -> HBITMAP {
-    let hdc_screen = GetDC(HWND::default());
-    let bitmap = CreateCompatibleBitmap(hdc_screen, 1, 1);
-    let hdc = CreateCompatibleDC(hdc_screen);
-    let old = SelectObject(hdc, bitmap);
-    let brush = CreateSolidBrush(COLORREF(0));
-    FillRect(
-        hdc,
-        &RECT {
-            left: 0,
-            top: 0,
-            right: 1,
-            bottom: 1,
-        },
-        brush,
-    );
-    let _ = DeleteObject(brush);
-    SelectObject(hdc, old);
-    let _ = DeleteDC(hdc);
-    ReleaseDC(HWND::default(), hdc_screen);
-    bitmap
+/// Copies `frame` darkened.
+fn dim(frame: &ScreenBitmap) -> Result<ScreenBitmap, String> {
+    let (w, h) = (frame.width, frame.height);
+    ScreenBitmap::draw(w, h, |dc, _| unsafe {
+        // Black, then the frame blended with the rest of the opacity.
+        let _ = PatBlt(dc, 0, 0, w, h, BLACKNESS);
+        let source = CreateCompatibleDC(dc);
+        let old = SelectObject(source, frame.handle);
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255 - DIM_ALPHA,
+            AlphaFormat: 0,
+        };
+        let blended = AlphaBlend(dc, 0, 0, w, h, source, 0, 0, w, h, blend).ok();
+        SelectObject(source, old);
+        let _ = DeleteDC(source);
+        blended
+    })
 }
 
 /// Shows a full-screen selection overlay over the frozen `frame` and runs a
 /// modal message loop until the user drags a rectangle or cancels (Esc,
 /// right-click, switching windows).
 ///
-/// Returns the selected region in monitor-relative coordinates.
-pub fn run_selection_overlay(frame: &CapturedFrame) -> Option<RECT> {
+/// `monitor` is the screen area `frame` was taken from. Returns the selected
+/// region in monitor-relative coordinates.
+pub fn run_selection_overlay(frame: &ScreenBitmap, monitor: &RECT) -> Option<RECT> {
+    let dimmed = dim(frame).ok()?;
     unsafe {
         let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
 
@@ -137,22 +136,22 @@ pub fn run_selection_overlay(frame: &CapturedFrame) -> Option<RECT> {
 
         let state_ptr = Box::into_raw(Box::new(OverlayState {
             frame,
+            dimmed,
             start_pt: None,
             current_pt: None,
+            painted: None,
             is_dragging: false,
             selection_result: None,
             closing: false,
-            dark_bitmap: create_dark_bitmap(),
         }));
 
-        let rect = frame.monitor.rect;
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             OVERLAY_CLASS_NAME,
             w!("OCR Anywhere Selection"),
             WS_POPUP,
-            rect.left,
-            rect.top,
+            monitor.left,
+            monitor.top,
             frame.width,
             frame.height,
             HWND::default(),
@@ -170,8 +169,8 @@ pub fn run_selection_overlay(frame: &CapturedFrame) -> Option<RECT> {
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            rect.left,
-            rect.top,
+            monitor.left,
+            monitor.top,
             frame.width,
             frame.height,
             SWP_SHOWWINDOW,
@@ -192,63 +191,107 @@ pub fn run_selection_overlay(frame: &CapturedFrame) -> Option<RECT> {
     }
 }
 
-unsafe fn paint(hwnd: HWND, state: &OverlayState) {
+/// Repaints what changed since the last paint: the border of both selections
+/// and the area only one of them covers.
+unsafe fn invalidate_selection(hwnd: HWND, state: &OverlayState) {
+    let (Some(old), Some(new)) = (state.painted, state.selection()) else {
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    };
+    let changed = RECT {
+        left: old.left.min(new.left),
+        top: old.top.min(new.top),
+        right: old.right.max(new.right),
+        bottom: old.bottom.max(new.bottom),
+    };
+    let unchanged = RECT {
+        left: old.left.max(new.left),
+        top: old.top.max(new.top),
+        right: old.right.min(new.right),
+        bottom: old.bottom.min(new.bottom),
+    };
+    let _ = InvalidateRect(hwnd, Some(&inflate(&changed, BORDER)), false);
+    let unchanged = inflate(&unchanged, -BORDER);
+    if unchanged.left < unchanged.right && unchanged.top < unchanged.bottom {
+        let _ = ValidateRect(hwnd, Some(&unchanged));
+    }
+}
+
+/// Draws the overlay. Every pixel is drawn once, so no back buffer is needed
+/// to avoid flicker; Windows clips the copies to the invalidated area.
+unsafe fn paint(hwnd: HWND, state: &mut OverlayState) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
-    let (w, h) = (state.frame().width, state.frame().height);
-
-    // Compose into a back buffer to avoid flicker.
-    let hdc_mem = CreateCompatibleDC(hdc);
-    let back_buffer = CreateCompatibleBitmap(hdc, w, h);
-    let old_buf = SelectObject(hdc_mem, back_buffer);
-
-    let hdc_src = CreateCompatibleDC(hdc);
-    let old_src = SelectObject(hdc_src, HGDIOBJ(state.frame().hbitmap_handle as _));
-    let _ = BitBlt(hdc_mem, 0, 0, w, h, hdc_src, 0, 0, SRCCOPY);
-    SelectObject(hdc_src, old_src);
-    let _ = DeleteDC(hdc_src);
-
-    let hdc_dark = CreateCompatibleDC(hdc);
-    let old_dark = SelectObject(hdc_dark, state.dark_bitmap);
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: DIM_ALPHA,
-        AlphaFormat: 0,
-    };
-    let dim = |dc: HDC, x: i32, y: i32, cx: i32, cy: i32| {
-        if cx > 0 && cy > 0 {
-            let _ = AlphaBlend(dc, x, y, cx, cy, hdc_dark, 0, 0, 1, 1, blend);
-        }
-    };
-
-    match state.selection() {
-        Some(r) => {
-            // Dim everything around the (clear) selection.
-            dim(hdc_mem, 0, 0, w, r.top);
-            dim(hdc_mem, 0, r.bottom, w, h - r.bottom);
-            dim(hdc_mem, 0, r.top, r.left, r.bottom - r.top);
-            dim(hdc_mem, r.right, r.top, w - r.right, r.bottom - r.top);
-
-            let pen = CreatePen(PS_SOLID, 2, BORDER_COLOR);
-            let old_pen = SelectObject(hdc_mem, pen);
-            let old_brush = SelectObject(hdc_mem, GetStockObject(NULL_BRUSH));
-            let _ = Rectangle(hdc_mem, r.left, r.top, r.right, r.bottom);
-            SelectObject(hdc_mem, old_brush);
-            SelectObject(hdc_mem, old_pen);
-            let _ = DeleteObject(pen);
-        }
-        None => dim(hdc_mem, 0, 0, w, h),
-    }
-
-    SelectObject(hdc_dark, old_dark);
-    let _ = DeleteDC(hdc_dark);
-
-    let _ = BitBlt(hdc, 0, 0, w, h, hdc_mem, 0, 0, SRCCOPY);
-    SelectObject(hdc_mem, old_buf);
-    let _ = DeleteObject(back_buffer);
-    let _ = DeleteDC(hdc_mem);
+    draw(hdc, state.frame, &state.dimmed, state.selection());
     let _ = EndPaint(hwnd, &ps);
+    // Nothing selected yet is an empty selection.
+    state.painted = Some(state.selection().unwrap_or_default());
+}
+
+unsafe fn draw(hdc: HDC, frame: &ScreenBitmap, dimmed: &ScreenBitmap, selection: Option<RECT>) {
+    let (w, h) = (frame.width, frame.height);
+    let source = CreateCompatibleDC(hdc);
+    let copy = |bitmap: HBITMAP, left: i32, top: i32, right: i32, bottom: i32| {
+        if left < right && top < bottom {
+            let old = SelectObject(source, bitmap);
+            let _ = BitBlt(
+                hdc,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                source,
+                left,
+                top,
+                SRCCOPY,
+            );
+            SelectObject(source, old);
+        }
+    };
+
+    if let Some(r) = selection {
+        let outer = RECT {
+            left: r.left - BORDER / 2,
+            top: r.top - BORDER / 2,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        copy(dimmed.handle, 0, 0, w, outer.top);
+        copy(dimmed.handle, 0, outer.bottom, w, h);
+        copy(dimmed.handle, 0, outer.top, outer.left, outer.bottom);
+        copy(dimmed.handle, outer.right, outer.top, w, outer.bottom);
+
+        let brush = CreateSolidBrush(BORDER_COLOR);
+        let inner = inflate(&outer, -BORDER);
+        if inner.left < inner.right && inner.top < inner.bottom {
+            let (o, i) = (outer, inner);
+            for edge in [
+                RECT { bottom: i.top, ..o },
+                RECT { top: i.bottom, ..o },
+                RECT {
+                    top: i.top,
+                    bottom: i.bottom,
+                    right: i.left,
+                    ..o
+                },
+                RECT {
+                    top: i.top,
+                    bottom: i.bottom,
+                    left: i.right,
+                    ..o
+                },
+            ] {
+                FillRect(hdc, &edge, brush);
+            }
+            copy(frame.handle, i.left, i.top, i.right, i.bottom);
+        } else {
+            FillRect(hdc, &outer, brush);
+        }
+        let _ = DeleteObject(brush);
+    } else {
+        copy(dimmed.handle, 0, 0, w, h);
+    }
+    let _ = DeleteDC(source);
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -310,7 +353,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Some(state) = state_ptr.as_mut() {
                 if state.is_dragging {
                     state.current_pt = Some(point_from_lparam(lparam));
-                    let _ = InvalidateRect(hwnd, None, false);
+                    invalidate_selection(hwnd, state);
                 }
             }
             LRESULT(0)
@@ -344,7 +387,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
-            if let Some(state) = state_ptr.as_ref() {
+            if let Some(state) = state_ptr.as_mut() {
                 paint(hwnd, state);
                 LRESULT(0)
             } else {

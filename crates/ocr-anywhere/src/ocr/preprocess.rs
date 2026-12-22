@@ -52,12 +52,13 @@ fn resample_padded(region: &CapturedRegion, scale: f32, max_dimension: u32) -> C
         return region.clone();
     }
 
-    let mut scale = scale;
     let usable = (max_dimension as usize).saturating_sub(PADDING * 2).max(1) as f32;
     let longest = w.max(h) as f32;
-    if longest * scale > usable {
-        scale = usable / longest;
-    }
+    let scale = if longest * scale > usable {
+        usable / longest
+    } else {
+        scale
+    };
 
     let scaled_w = ((w as f32 * scale).round() as usize).max(1);
     let scaled_h = ((h as f32 * scale).round() as usize).max(1);
@@ -78,52 +79,52 @@ fn resample_padded(region: &CapturedRegion, scale: f32, max_dimension: u32) -> C
         *slot = values[values.len() / 2];
     }
 
-    let mut out: Vec<u8> = background
-        .iter()
-        .copied()
-        .cycle()
-        .take(out_w * out_h * 4)
+    let mut out = background.repeat(out_w * out_h);
+    let stride = out_w * 4;
+
+    // Bilinear resampling. The horizontal positions are the same for every row.
+    let columns: Vec<(usize, usize, f32)> = (0..scaled_w)
+        .map(|x| {
+            let (x0, x1, dx) = sample_position(x, scale, w);
+            (x0 * 4, x1 * 4, dx)
+        })
         .collect();
-
-    // Bilinear resampling
-    for y in 0..scaled_h {
-        let src_y = y as f32 / scale;
-        let y0 = (src_y.floor() as usize).min(h - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let dy = src_y - y0 as f32;
-        let dst_row = ((y + PADDING) * out_w + PADDING) * 4;
-
-        for x in 0..scaled_w {
-            let src_x = x as f32 / scale;
-            let x0 = (src_x.floor() as usize).min(w - 1);
-            let x1 = (x0 + 1).min(w - 1);
-            let dx = src_x - x0 as f32;
-            let (p00, p10, p01, p11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
-
-            for c in 0..4 {
-                let val = (1.0 - dx) * (1.0 - dy) * p00[c] as f32
-                    + dx * (1.0 - dy) * p10[c] as f32
-                    + (1.0 - dx) * dy * p01[c] as f32
-                    + dx * dy * p11[c] as f32;
-                out[dst_row + x * 4 + c] = val.round().clamp(0.0, 255.0) as u8;
+    let rows = out
+        .chunks_exact_mut(stride)
+        .skip(PADDING)
+        .take(scaled_h)
+        .enumerate();
+    for (y, row) in rows {
+        let (y0, y1, dy) = sample_position(y, scale, h);
+        let top = &region.bgra_data[y0 * w * 4..][..w * 4];
+        let bottom = &region.bgra_data[y1 * w * 4..][..w * 4];
+        let pixels = row[PADDING * 4..].chunks_exact_mut(4);
+        for (dst, &(x0, x1, dx)) in pixels.zip(&columns) {
+            let weights = [
+                (1.0 - dx) * (1.0 - dy),
+                dx * (1.0 - dy),
+                (1.0 - dx) * dy,
+                dx * dy,
+            ];
+            let corners = [
+                &top[x0..x0 + 4],
+                &top[x1..x1 + 4],
+                &bottom[x0..x0 + 4],
+                &bottom[x1..x1 + 4],
+            ];
+            for (c, value) in dst.iter_mut().enumerate() {
+                *value = round_to_u8(
+                    weights[0] * corners[0][c] as f32
+                        + weights[1] * corners[1][c] as f32
+                        + weights[2] * corners[2][c] as f32
+                        + weights[3] * corners[3][c] as f32,
+                );
             }
         }
     }
 
-    // Mild sharpening after upscaling keeps small glyphs (colons, accents) separated.
     if scale > 1.0 {
-        let source = out.clone();
-        for y in 1..out_h - 1 {
-            for x in 1..out_w - 1 {
-                let idx = (y * out_w + x) * 4;
-                for c in 0..3 {
-                    let at = |xx: usize, yy: usize| source[(yy * out_w + xx) * 4 + c] as f32;
-                    let sharp = at(x, y) * 1.25
-                        - (at(x, y - 1) + at(x, y + 1) + at(x - 1, y) + at(x + 1, y)) * 0.0625;
-                    out[idx + c] = sharp.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
+        sharpen(&mut out, stride);
     }
 
     CapturedRegion {
@@ -133,24 +134,63 @@ fn resample_padded(region: &CapturedRegion, scale: f32, max_dimension: u32) -> C
     }
 }
 
+/// The two source positions around output position `i`, and the weight of the second.
+fn sample_position(i: usize, scale: f32, len: usize) -> (usize, usize, f32) {
+    let position = i as f32 / scale;
+    let first = (position as usize).min(len - 1);
+    (first, (first + 1).min(len - 1), position - first as f32)
+}
+
+/// `f32::round`, without the call into the C runtime it compiles to.
+fn round_to_u8(value: f32) -> u8 {
+    let floor = value as i32;
+    (floor + (value - floor as f32 >= 0.5) as i32).clamp(0, 255) as u8
+}
+
+/// Mild sharpening (center x1.25, neighbors x-0.0625), which keeps small glyphs
+/// (colons, accents) separated after upscaling. The border is left as is.
+fn sharpen(bgra: &mut [u8], stride: usize) {
+    // Original values of the rows already overwritten.
+    let mut above = bgra[..stride].to_vec();
+    let mut current = vec![0u8; stride];
+    for y in 1..bgra.len() / stride - 1 {
+        let (row, below) = bgra[y * stride..(y + 2) * stride].split_at_mut(stride);
+        current.copy_from_slice(row);
+        let neighbors = current
+            .iter()
+            .zip(&current[4..])
+            .zip(&current[8..])
+            .zip(above[4..].iter().zip(&below[4..]));
+        for (i, (dst, (((&left, &center), &right), (&up, &down)))) in
+            row[4..].iter_mut().zip(neighbors).enumerate()
+        {
+            let around = left as i32 + right as i32 + up as i32 + down as i32;
+            let sharp = (center as i32 * 20 - around + 8) >> 4;
+            // The alpha channel stays opaque.
+            *dst = if i % 4 == 3 {
+                center
+            } else {
+                sharp.clamp(0, 255) as u8
+            };
+        }
+        std::mem::swap(&mut above, &mut current);
+    }
+}
+
 /// Converts to grayscale and maps the 2nd–98th luminance percentiles to the
 /// full range, so faint text stands out from its background.
 fn stretch_contrast(region: &mut CapturedRegion) {
-    let luma: Vec<u8> = region
-        .bgra_data
-        .chunks_exact(4)
-        .map(|p| ((p[2] as u32 * 299 + p[1] as u32 * 587 + p[0] as u32 * 114) / 1000) as u8)
-        .collect();
-    if luma.is_empty() {
-        return;
+    fn luma(p: &[u8]) -> usize {
+        ((p[2] as u32 * 299 + p[1] as u32 * 587 + p[0] as u32 * 114) / 1000) as usize
     }
 
     let mut histogram = [0usize; 256];
-    for &l in &luma {
-        histogram[l as usize] += 1;
+    for pixel in region.bgra_data.chunks_exact(4) {
+        histogram[luma(pixel)] += 1;
     }
+    let total: usize = histogram.iter().sum();
     let percentile = |fraction: f32| {
-        let target = (luma.len() as f32 * fraction) as usize;
+        let target = (total as f32 * fraction) as usize;
         let mut seen = 0;
         for (value, count) in histogram.iter().enumerate() {
             seen += count;
@@ -163,12 +203,12 @@ fn stretch_contrast(region: &mut CapturedRegion) {
     let low = percentile(0.02);
     let high = percentile(0.98).max(low + 1.0);
 
-    for (pixel, &l) in region.bgra_data.chunks_exact_mut(4).zip(&luma) {
-        let v = ((l as f32 - low) * 255.0 / (high - low)).clamp(0.0, 255.0) as u8;
-        pixel[0] = v;
-        pixel[1] = v;
-        pixel[2] = v;
-        pixel[3] = 255;
+    let stretched: [u8; 256] =
+        std::array::from_fn(|l| ((l as f32 - low) * 255.0 / (high - low)).clamp(0.0, 255.0) as u8);
+
+    for pixel in region.bgra_data.chunks_exact_mut(4) {
+        let v = stretched[luma(pixel)];
+        pixel.copy_from_slice(&[v, v, v, 255]);
     }
 }
 

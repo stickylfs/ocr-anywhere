@@ -48,30 +48,22 @@ impl OcrManager {
 
     /// Lists all installed Windows OCR language tags (e.g. ["en-US", "es-ES"]).
     pub fn get_available_languages() -> Vec<String> {
-        let mut languages = Vec::new();
-        if let Ok(list) = OcrEngine::AvailableRecognizerLanguages() {
-            if let Ok(size) = list.Size() {
-                for i in 0..size {
-                    if let Ok(lang) = list.GetAt(i) {
-                        if let Ok(tag) = lang.LanguageTag() {
-                            languages.push(tag.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        languages
+        let list = || -> windows::core::Result<Vec<String>> {
+            let list = OcrEngine::AvailableRecognizerLanguages()?;
+            (0..list.Size()?)
+                .map(|i| Ok(list.GetAt(i)?.LanguageTag()?.to_string()))
+                .collect()
+        };
+        list().unwrap_or_default()
     }
 
     /// Gets or creates an OcrEngine for a specific language tag.
     pub fn get_or_create_engine(&mut self, language_tag: &str) -> Option<&OcrEngine> {
         if !self.cached_engines.contains_key(language_tag) {
-            let htag = HSTRING::from(language_tag);
-            if let Ok(lang) = Language::CreateLanguage(&htag) {
-                if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-                    self.cached_engines.insert(language_tag.to_string(), engine);
-                }
-            }
+            let engine = Language::CreateLanguage(&HSTRING::from(language_tag))
+                .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang))
+                .ok()?;
+            self.cached_engines.insert(language_tag.to_string(), engine);
         }
         self.cached_engines.get(language_tag)
     }
@@ -79,9 +71,7 @@ impl OcrManager {
     /// Gets or creates the default user profile OCR engine.
     pub fn get_user_profile_engine(&mut self) -> Option<&OcrEngine> {
         if self.user_profile_engine.is_none() {
-            if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
-                self.user_profile_engine = Some(engine);
-            }
+            self.user_profile_engine = OcrEngine::TryCreateFromUserProfileLanguages().ok();
         }
         self.user_profile_engine.as_ref()
     }
@@ -99,56 +89,44 @@ impl OcrManager {
             }
         }
 
-        // Automatic mode: Evaluate candidate recognizers
-        let available = Self::get_available_languages();
-
+        let mut available = Self::get_available_languages();
         if available.is_empty() {
-            // Fallback to user profile languages
             return match self.get_user_profile_engine() {
                 Some(engine) => recognize_bitmap(engine, bitmap).map_err(failed),
                 None => Err(OcrError::NoLanguages),
             };
         }
-
-        if available.len() == 1 {
-            let tag = &available[0];
+        if let [tag] = available.as_slice() {
             if let Some(engine) = self.get_or_create_engine(tag) {
                 return recognize_bitmap(engine, bitmap).map_err(failed);
             }
         }
 
-        // Multiple languages installed: run multi-engine scoring prioritizing system UI language
-        let system_lang = ocr_anywhere_common::Language::detect_system_language();
-        let pref_prefix = match system_lang {
+        // Several languages: keep the most plausible result, with a slight
+        // preference for the Windows interface language.
+        let system_prefix = match ocr_anywhere_common::Language::detect_system_language() {
             ocr_anywhere_common::Language::Es => "es",
             ocr_anywhere_common::Language::En => "en",
         };
+        let is_system = |tag: &str| tag.to_lowercase().starts_with(system_prefix);
+        available.sort_by_key(|tag| !is_system(tag));
 
-        let mut sorted_available = available.clone();
-        sorted_available.sort_by_key(|tag| {
-            if tag.to_lowercase().starts_with(pref_prefix) {
-                0
-            } else {
-                1
+        let mut best_result = None;
+        let mut highest_score = -1.0;
+        for tag in &available {
+            let Some(engine) = self.get_or_create_engine(tag) else {
+                continue;
+            };
+            let Ok(result) = recognize_bitmap(engine, bitmap) else {
+                continue;
+            };
+            let mut score = score_recognized_text(&result);
+            if is_system(tag) {
+                score *= 1.10;
             }
-        });
-
-        let mut best_result: Option<RecognizedText> = None;
-        let mut highest_score: f64 = -1.0;
-
-        for tag in &sorted_available {
-            if let Some(engine) = self.get_or_create_engine(tag) {
-                if let Ok(result) = recognize_bitmap(engine, bitmap) {
-                    let mut score = score_recognized_text(&result);
-                    // Slight prior preference if engine matches system UI language
-                    if tag.to_lowercase().starts_with(pref_prefix) {
-                        score *= 1.10;
-                    }
-                    if score > highest_score {
-                        highest_score = score;
-                        best_result = Some(result);
-                    }
-                }
+            if score > highest_score {
+                highest_score = score;
+                best_result = Some(result);
             }
         }
 
